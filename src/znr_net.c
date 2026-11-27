@@ -574,6 +574,7 @@ static void znr_net_client_init(struct znr_net_client *ncli)
 {
 	memset(ncli, 0, sizeof(*ncli));
 	ncli->inaddrlen = sizeof(struct sockaddr_in);
+	pthread_mutex_init(&ncli->io_lock, NULL);
 }
 
 static int znr_net_get_port(void)
@@ -619,6 +620,7 @@ void znr_net_disconnect(struct znr_net_client *ncli)
 
 	znr_info("Disconnecting client %s:%d\n", ncli->ip, ncli->port);
 
+	pthread_mutex_destroy(&ncli->io_lock);
 	shutdown(ncli->sd, SHUT_RDWR);
 	close(ncli->sd);
 	ncli->sd = 0;
@@ -634,7 +636,9 @@ void znr_net_shutdown(struct znr_net_client *ncli)
 
 	znr_info("Disconnecting client %s:%d\n", ncli->ip, ncli->port);
 
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_SHUTDOWN, NULL);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		znr_err("Failed to sent shutdown request to server\n");
 
@@ -853,12 +857,16 @@ int znr_net_get_mntdir_info(struct znr_net_client *ncli)
 
 	znr_verbose("Sending mntdir info request\n");
 
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_MNTDIR_INFO, NULL);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	ret = znr_net_recv_rep(ncli, ZNR_NET_MNTDIR_INFO, &err,
 			       (void **)&mntdir_info, &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		return ret;
 
@@ -902,12 +910,16 @@ int znr_net_get_dev_info(struct znr_net_client *ncli)
 
 	znr_verbose("Sending device info request\n");
 
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_DEV_INFO, NULL);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	ret = znr_net_recv_rep(ncli, ZNR_NET_DEV_INFO, &err,
 			       (void **)&dev_info, &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		return ret;
 
@@ -965,12 +977,17 @@ int znr_net_get_dev_rep_zones(struct znr_net_client *ncli,
 
 	params.zone_start = zno;
 	params.nr_zones = nr_zones;
+
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_DEV_REP_ZONES, &params);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	ret = znr_net_recv_rep(ncli, ZNR_NET_DEV_REP_ZONES, &err,
 			       &data, &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		return ret;
 
@@ -1029,12 +1046,17 @@ int znr_net_get_file_extents(struct znr_net_client *ncli, char *path,
 	}
 
 	strncpy((char *)params.p, path, sizeof(params.p) - 1);
+
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_FILE_EXTENTS, &params);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	ret = znr_net_recv_rep(ncli, ZNR_NET_FILE_EXTENTS, &err,
 			       (void **)&ext, &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		return ret;
 
@@ -1095,12 +1117,17 @@ int znr_net_get_extents_in_range(struct znr_net_client *ncli,
 	params.sector = sector;
 	params.nr_sectors = nr_sectors;
 	params.flags = flags;
+
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_EXTENTS_IN_RANGE, &params);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	ret = znr_net_recv_rep(ncli, ZNR_NET_EXTENTS_IN_RANGE, &err,
 			       (void **)&ext, &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		return ret;
 
@@ -1151,12 +1178,17 @@ int znr_net_get_blockgroup_report(struct znr_net_client *ncli,
 
 	args.bg_start = bg_no;
 	args.nr_bgs = nr_bgs;
+
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_REPORT_BLOCKGROUPS, &args);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	ret = znr_net_recv_rep(ncli, ZNR_NET_REPORT_BLOCKGROUPS, &err, &data,
 			       &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret)
 		return ret;
 
@@ -1208,19 +1240,24 @@ int znr_net_get_blockgroups(struct znr_net_client *ncli,
 	if (!nr_bgs || !bgs)
 		return -EINVAL;
 
+	pthread_mutex_lock(&ncli->io_lock);
 	ret = znr_net_send_req(ncli, ZNR_NET_BLOCKGROUPS, NULL);
-	if (ret)
+	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		return ret;
+	}
 
 	/* First receive the number of blockgroups */
 	ret = znr_net_recv_rep(ncli, ZNR_NET_BLOCKGROUPS, &err,
 			       &data, &data_size);
 	if (ret) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		znr_err("Get number of blockgroups failed\n");
 		return ret;
 	}
 
 	if (data_size != sizeof(*nr_bgs)) {
+		pthread_mutex_unlock(&ncli->io_lock);
 		znr_err("Number of blockgroups, receive error\n");
 		ret = -EINVAL;
 		goto free;
@@ -1228,12 +1265,14 @@ int znr_net_get_blockgroups(struct znr_net_client *ncli,
 
 	*nr_bgs = *((unsigned int *)data);
 	free(data);
+	data = NULL;
 
 	znr_verbose("Get blockgroups: attempting to retrieve  %u blockgroups\n",
 		    *nr_bgs);
 	/* Get blockgroups data */
 	ret = znr_net_recv_rep(ncli, ZNR_NET_BLOCKGROUPS, &err,
 			       &data, &data_size);
+	pthread_mutex_unlock(&ncli->io_lock);
 	if (ret) {
 		znr_err("Get blockgroups information failed\n");
 		return ret;
