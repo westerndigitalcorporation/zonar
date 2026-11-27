@@ -18,6 +18,15 @@
 
 #include "znr.h"
 
+struct znr_gui_click_info {
+	struct znr_gui_blockgroup *gui_bg;
+	unsigned int bg_no;
+
+	char *extents_info;
+	struct znr_extent *extents;
+	unsigned int nr_extents;
+};
+
 struct znr_gui_search_info {
 	/* Name of the file being searched. */
 	char			*name;
@@ -151,6 +160,12 @@ struct znr_gui {
 	 * we don't allow the user to queue another.
 	 */
 	gboolean		search_pending;
+
+	/*
+	 * Set true if a user request for blockgroup click is pending. If set,
+	 * we don't allow the user to queue another.
+	 */
+	gboolean		click_pending;
 
 	/*
 	 * The minimum time to wait after a watch task completes, before
@@ -958,62 +973,99 @@ znr_gui_add_extents_dialog_tab(char *tab_label,
 	return tab;
 }
 
-static void znr_gui_click_bg_cb(GtkGestureClick *self, gint n_press,
-				gdouble x, gdouble y, gpointer user_data)
+static void znr_gui_free_click_info(gpointer data)
 {
-	struct znr_gui_blockgroup *gui_bg =
-		(struct znr_gui_blockgroup *)user_data;
-	struct znr_gui_extents_tab *tab;
-	GtkTextBuffer *text_buffer;
-	struct znr_extent *extents;
+	struct znr_gui_click_info *info = data;
+
+	free(info->extents);
+	free(info->extents_info);
+	g_free(info);
+}
+
+static void znr_gui_click_task(GTask *task,
+			       gpointer source_object,
+			       gpointer data,
+			       GCancellable *cancellable)
+{
+	struct znr_gui_click_info *info = data;
 	struct znr_blockgroup *bg;
-	unsigned int nr_extents;
-	GtkTextIter iter;
-	char wp_str[32] = "N/A";
-	char nr_zones_str[32] = "N/A";
+	struct znr_extent *extents = NULL;
+	unsigned int nr_extents = 0;
 	char *extents_info = NULL;
-	char info[256];
-	char tab_label[32], *bg_info;
-	unsigned long long wp;
-	bool bg_full;
 	int ret;
 
-	if (!gui_bg || !gui_bg->bg || znrg.watch_ms)
-		return;
+	g_assert(info);
+	g_assert(znrg.click_pending);
 
-	/* If the blockgroup already has a tab, focus it. */
-	if (gui_bg->tab) {
-		adw_tab_view_set_selected_page(znrg.extents_tab_view,
-					       gui_bg->tab->page);
-		return;
-	}
-
-	/* Update the blockgroup */
-	ret = znr_gui_report_bgs(gui_bg->bg_no, 1);
+	ret = znr_gui_report_bgs(info->bg_no, 1);
 	if (ret) {
-		znr_gui_err("Report Blockgroup Failed",
-			    "Report blockgroups for blockgroup %u failed (%s)",
-			    gui_bg->bg_no, strerror(errno));
-		return;
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+					"Report blockgroups for blockgroup %u failed (%s)",
+					info->bg_no, strerror(errno));
+		goto free;
 	}
 
-	/* Get all extents in the clicked blockgroup */
-	bg = gui_bg->bg;
+	bg = &znr.bgs[info->bg_no];
+	g_mutex_lock(&znrg_io_lock);
 	ret = znr_fs_get_extents_in_range(bg->sector, bg->nr_sectors,
 					  bg->fs_device_type, &extents,
 					  &nr_extents);
+	g_mutex_unlock(&znrg_io_lock);
 	if (ret) {
-		znr_gui_err("Failed to get blockgroup extents\n", NULL);
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+					"Failed to get blockgroup extents");
+		goto free;
+	}
+
+	extents_info = znr_gui_extent_info(extents, nr_extents, NULL);
+	if (!extents_info) {
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+					"Failed to get extent information");
+		free(extents);
+		goto free;
+	}
+
+	info->extents = extents;
+	info->nr_extents = nr_extents;
+	info->extents_info = extents_info;
+
+	g_task_return_pointer(task, info, znr_gui_free_click_info);
+	return;
+
+free:
+	znr_gui_free_click_info(info);
+}
+
+static void znr_gui_click_done(GObject *source,
+			       GAsyncResult *res,
+			       gpointer user_data)
+{
+	GError *error = NULL;
+	struct znr_gui_click_info *info =
+		g_task_propagate_pointer(G_TASK(res), &error);
+	struct znr_gui_blockgroup *gui_bg;
+	struct znr_blockgroup *bg;
+	struct znr_gui_extents_tab *tab;
+	GtkTextBuffer *text_buffer;
+	GtkTextIter iter;
+	char wp_str[32] = "N/A";
+	char nr_zones_str[32] = "N/A";
+	char info_str[256];
+	char tab_label[32];
+	unsigned long long wp;
+	bool bg_full;
+
+	g_assert(znrg.click_pending);
+	znrg.click_pending = false;
+
+	if (error) {
+		znr_gui_err("Report Blockgroup Failed", "%s", error->message);
+		g_error_free(error);
 		return;
 	}
 
-	/* Build extent information string */
-	extents_info = znr_gui_extent_info(extents, nr_extents, NULL);
-	if (!extents_info) {
-		znr_gui_err("Failed to get extent information\n", NULL);
-		free(extents);
-		return;
-	}
+	gui_bg = info->gui_bg;
+	bg = &znr.bgs[info->bg_no];
 
 	/* Set the extents information text. */
 	text_buffer = gtk_text_buffer_new(NULL);
@@ -1038,32 +1090,88 @@ static void znr_gui_click_bg_cb(GtkGestureClick *self, gint n_press,
 		snprintf(nr_zones_str, sizeof(nr_zones_str), "%llu",
 			 bg->nr_zones);
 
-	snprintf(info, sizeof(info),
+	snprintf(info_str, sizeof(info_str),
 		 "<b>Blockgroup %u</b>\nSector: 0x%llx\nSize: 0x%llx sectors\n"
 		 "WP: %s\nNumber of backing zones: %s\n",
-		 gui_bg->bg_no, bg->sector, bg->nr_sectors, wp_str,
+		 info->bg_no, bg->sector, bg->nr_sectors, wp_str,
 		 nr_zones_str);
 
-	bg_info = info;
-	gtk_text_buffer_insert_markup(text_buffer, &iter, bg_info,
-				      strlen(bg_info));
-	gtk_text_buffer_insert_markup(text_buffer, &iter, extents_info,
-				      strlen(extents_info));
-	free(extents_info);
+	gtk_text_buffer_insert_markup(text_buffer, &iter, info_str,
+				      strlen(info_str));
+	gtk_text_buffer_insert_markup(text_buffer, &iter, info->extents_info,
+				      strlen(info->extents_info));
 
 	/* Open the tab */
 	snprintf(tab_label, sizeof(tab_label), "Blockgroup %u",
-		 gui_bg->bg_no);
+		 info->bg_no);
 	tab = znr_gui_add_extents_dialog_tab(tab_label, text_buffer);
-	if (!tab)
+	if (!tab) {
+		znr_gui_free_click_info(info);
 		return;
+	}
 
-	gui_bg->tab = tab;
-	tab->bg = gui_bg;
-	tab->extents = extents;
-	tab->nr_extents = nr_extents;
+	if (gui_bg) {
+		gui_bg->tab = tab;
+		tab->bg = gui_bg;
+	}
+	tab->extents = info->extents;
+	tab->nr_extents = info->nr_extents;
+
+	free(info->extents_info);
+	g_free(info);
 
 	znr_gui_update();
+}
+
+static int znr_gui_setup_click_task(struct znr_gui_blockgroup *gui_bg)
+{
+	GTask *task;
+	struct znr_gui_click_info *info;
+	GAsyncReadyCallback done = znr_gui_click_done;
+
+	g_assert(gui_bg);
+
+	if (znrg.click_pending) {
+		znr_err("Blockgroup click busy\n");
+		return 1;
+	}
+
+	info = g_new0(struct znr_gui_click_info, 1);
+	if (!info)
+		return 1;
+
+	info->gui_bg = gui_bg;
+	info->bg_no = gui_bg->bg_no;
+
+	znrg.click_pending = true;
+	task = g_task_new(NULL, NULL, done, NULL);
+	g_task_set_task_data(task, info, NULL);
+	g_task_run_in_thread(task, znr_gui_click_task);
+	g_object_unref(task);
+	return 0;
+}
+
+static void znr_gui_click_bg_cb(GtkGestureClick *self, gint n_press,
+				gdouble x, gdouble y, gpointer user_data)
+{
+	struct znr_gui_blockgroup *gui_bg =
+		(struct znr_gui_blockgroup *)user_data;
+	int ret;
+
+	if (!gui_bg || !gui_bg->bg || znrg.watch_ms || znrg.watch_pending ||
+	    znrg.watch_source || znrg.click_pending || znrg.search_pending)
+		return;
+
+	/* If the blockgroup already has a tab, focus it. */
+	if (gui_bg->tab) {
+		adw_tab_view_set_selected_page(znrg.extents_tab_view,
+					       gui_bg->tab->page);
+		return;
+	}
+
+	ret = znr_gui_setup_click_task(gui_bg);
+	if (ret)
+		znr_err("Failed to setup click task\n");
 }
 
 static void znr_gui_draw_legend(char *str, const GdkRGBA *color, cairo_t *cr,
