@@ -208,7 +208,6 @@ struct znr_gui {
 };
 
 static struct znr_gui znrg;
-static GMutex znrg_io_lock;
 
 #define ZNR_TYPE_BLOCKGROUP_ITEM	znr_gui_bg_item_get_type()
 G_DECLARE_FINAL_TYPE(znr_gui_bg_item, znr_gui_bg_item,
@@ -373,11 +372,9 @@ static int znr_gui_report_bgs(unsigned int bg_start, unsigned int nr_bgs)
 	if (bg_start + nr_bgs > znr.nr_bgs)
 		nr_bgs = znr.nr_bgs - bg_start;
 
-	g_mutex_lock(&znrg_io_lock);
 	/* Get blockgroup information */
 	ret = znr_bg_refresh(&znr.dev, znr.blk_zones, znr.nr_zones,
 			     znr.bgs, bg_start, nr_bgs);
-	g_mutex_unlock(&znrg_io_lock);
 	if (ret < 0) {
 		znr_err("Get blockgroup information failed %d (%s)\n",
 			errno, strerror(errno));
@@ -1006,11 +1003,9 @@ static void znr_gui_click_task(GTask *task,
 	}
 
 	bg = &znr.bgs[info->bg_no];
-	g_mutex_lock(&znrg_io_lock);
 	ret = znr_fs_get_extents_in_range(bg->sector, bg->nr_sectors,
 					  bg->fs_device_type, &extents,
 					  &nr_extents);
-	g_mutex_unlock(&znrg_io_lock);
 	if (ret) {
 		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
 					"Failed to get blockgroup extents");
@@ -2461,7 +2456,6 @@ int znr_gui_run(void)
 	ret = g_application_run(G_APPLICATION(app), 0, NULL);
 	/* Let inflight I/O finish, no further queue ups before exit */
 	znr_gui_disable_watch();
-	g_mutex_lock(&znrg_io_lock);
 
 	g_object_unref(app);
 	znr_gui_destroy();

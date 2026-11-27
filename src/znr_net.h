@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <pthread.h>
 
 #if __BIG_ENDIAN__
 # define htonll(x)	(x)
@@ -40,6 +41,13 @@ struct znr_net_client {
 
 	char			ip[INET_ADDRSTRLEN + 1];
 	int			port;
+
+	/*
+	 * The client (typically GUI), runs in a multi-threaded context, thus
+	 * this lock allows synchronizing any network requests/responses
+	 * to/from the server.
+	 */
+	pthread_mutex_t		io_lock;
 };
 
 #define ZNR_NET_MAGIC				   \
