@@ -211,6 +211,11 @@ static GtkWidget *znr_gui_create_grid(void);
 
 static gboolean znr_gui_setup_refresh_task(gpointer data);
 
+static ssize_t znr_gui_bsearch_ext(struct znr_extent *extents,
+				   unsigned int nr_extents,
+				   unsigned long long key,
+				   unsigned long long limit);
+
 static void znr_gui_bg_item_init(struct _znr_gui_bg_item *item)
 {
 	item->bg_no = 0;
@@ -545,12 +550,6 @@ static bool znr_gui_should_draw_bg_extents(struct znr_gui_blockgroup *bg,
 	return false;
 }
 
-static inline bool znr_gui_extent_is_in_bg(struct znr_extent *ext,
-					   struct znr_blockgroup *bg)
-{
-	return znr_fs_ext_in_bg(ext, bg);
-}
-
 static void
 znr_gui_draw_bg_extents(struct znr_gui_blockgroup *gui_bg, cairo_t *cr,
 			int width, int height)
@@ -561,6 +560,7 @@ znr_gui_draw_bg_extents(struct znr_gui_blockgroup *gui_bg, cairo_t *cr,
 	double x, y, w, h, ext_x, ext_w;
 	cairo_text_extents_t te;
 	struct znr_extent *ext;
+	ssize_t first_ext;
 	unsigned int i;
 	char str[16];
 
@@ -584,9 +584,23 @@ znr_gui_draw_bg_extents(struct znr_gui_blockgroup *gui_bg, cairo_t *cr,
 	w = width - 2;
 	h = height - 2;
 
-	for (i = 0; i < tab->nr_extents; i++) {
+	first_ext =  znr_gui_bsearch_ext(tab->extents, tab->nr_extents,
+					 bg_sect, bg_sect + bg_len);
+	if (first_ext < 0)
+		return;
+
+	g_assert(first_ext < tab->nr_extents);
+	for (i = first_ext; i < tab->nr_extents; i++) {
 		ext = &tab->extents[i];
-		if (!znr_gui_extent_is_in_bg(ext, bg))
+
+		/*
+		 * We've moved past the last extent that could have belonged
+		 * to this blockgroup
+		 */
+		if (ext->sector >= bg_sect + bg_len)
+			break;
+
+		if (!znr_fs_ext_in_bg(ext, bg))
 			continue;
 
 		/*
@@ -598,17 +612,18 @@ znr_gui_draw_bg_extents(struct znr_gui_blockgroup *gui_bg, cairo_t *cr,
 
 		/* Draw extent rectangle (no colour fill) */
 		cairo_rectangle(cr, x + ext_x, y, ext_w, h);
-		cairo_stroke(cr);
-
-		/* Draw extent number */
-		sprintf(str, "%d", ext->idx);
-		cairo_text_extents(cr, str, &te);
-		cairo_set_font_size(cr, znrg.zoom_level);
 
 		/*
 		 * With heavily fragmented files, only draw the extent number
 		 * if it fits in the extent
 		 */
+		if (ext_w <= 10.0)
+			continue;
+
+		sprintf(str, "%d", ext->idx);
+		cairo_set_font_size(cr, znrg.zoom_level);
+		cairo_text_extents(cr, str, &te);
+
 		if (te.width > ext_w / 2)
 			continue;
 
@@ -617,6 +632,7 @@ znr_gui_draw_bg_extents(struct znr_gui_blockgroup *gui_bg, cairo_t *cr,
 			y + h - 10);
 		cairo_show_text(cr, str);
 	}
+	cairo_stroke(cr);
 }
 
 static void znr_gui_bg_draw_cb(GtkDrawingArea *drawing_area,
@@ -1479,6 +1495,60 @@ static void znr_gui_free_search_info(gpointer data)
 	g_free(info);
 }
 
+/*
+ * Compare two znr_extents by sector, to be used by qsort().
+ * Returns 1 if a->sector > b->sector, 0 if a->sector == b->sector,
+ * or -1 if a->sector < b->sector.
+ */
+static int znr_gui_ext_cmp(const void *a, const void *b)
+{
+	const struct znr_extent *left = a;
+	const struct znr_extent *right = b;
+
+	return (left->sector > right->sector) - (left->sector < right->sector);
+}
+
+/*
+ * Using @key sector, binary search through a sorted array of file extents,
+ * returning the index of the first extent with a sector that is greater than
+ * or equal to the key but not greater than @limit sector.
+ *
+ * The @key should be the first sector of a blockgroup, and the @limit should
+ * be the last sector of a blockgroup. If a matching extent is not found, -1
+ * is returned.
+ */
+static ssize_t znr_gui_bsearch_ext(struct znr_extent *extents,
+			       unsigned int nr_extents,
+			       unsigned long long key,
+			       unsigned long long limit)
+{
+	ssize_t low = 0;
+	ssize_t high = nr_extents - 1;
+	ssize_t first = -1;
+
+	if (!extents || !nr_extents || key >= limit)
+		return -1;
+
+	while (low <= high) {
+		ssize_t mid = low + (high - low) / 2;
+		/*
+		 * Keep searching the left for the *first* valid extent sector
+		 * in the bg range
+		 */
+		if (extents[mid].sector >= key) {
+			first = mid;
+			high = mid - 1;
+		} else {
+			low = mid + 1;
+		}
+	}
+
+	if (first >= 0 && extents[first].sector < limit)
+		return first;
+
+	return -1;
+}
+
 static void znr_gui_search_task(GTask *task,
 				gpointer source_object,
 				gpointer data,
@@ -1516,6 +1586,14 @@ static void znr_gui_search_task(GTask *task,
 					znr.mnt_dir.f.path, info->name);
 		goto free;
 	}
+
+	/*
+	 * The FS does not gaurentee any order, thus, sort the extents in
+	 * ascending sector order, to allow binary search on extents when
+	 * drawing blockgroups.
+	 */
+	qsort(info->extents, info->nr_extents, sizeof(struct znr_extent),
+	      znr_gui_ext_cmp);
 
 	/*
 	 * Setup a full request if there aren't any outstanding, we want the
