@@ -34,7 +34,7 @@ struct znr_blockgroup {
 	 * Flags about this blockgroup. The upper 8bits are reserved for
 	 * runtime flags for the local context (in the server/client model).
 	 * Thus, these bits should be masked out when sending the flags field
-	 * over a network. The ZNR_BG_SHARED_FLAGS mask can be used for this.
+	 * over a network. The ZNR_BG_LOCAL_FLAGS mask can be used for this.
 	 */
 	unsigned int flags;
 
@@ -52,7 +52,10 @@ struct znr_blockgroup {
 	unsigned int fs_device_type;
 };
 
-#define ZNR_BG_SHARED_FLAGS ((1U << 24) - 1)
+/*
+ * Local flags used by the GUI: high order bits 24-31
+ */
+#define ZNR_BG_LOCAL_FLAGS	0xFF000000U
 
 enum znr_bg_flags {
 	/*
