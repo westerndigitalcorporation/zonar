@@ -18,9 +18,27 @@
 
 #include "znr.h"
 
+struct znr_gui_search_info {
+	/* Name of the file being searched. */
+	char			*name;
+
+	/*
+	 * Set once the extents are found, must be freed by the done callback.
+	 */
+	char			*extents_info;
+
+	struct znr_extent	*extents;
+	unsigned int		nr_extents;
+
+	struct znr_fs_file	*file;
+};
+
 struct znr_gui_bg_report_info {
 	unsigned int starting_bg;
 	unsigned int nr_bgs;
+
+	/* Keep any tabs already open when reporting blockgroups. */
+	bool	     keep_tabs;
 };
 
 /*
@@ -123,10 +141,16 @@ struct znr_gui {
 	GListStore		*bg_list;
 
 	/*
-	 * Set true if a user request refresh is pending. If set,
-	 * we don't allow the user to queue another.
+	 * Set to true if a user request for a file search is pending. If set,
+	 * we do not allow the user to queue another file search.
 	 */
 	gboolean		refresh_pending;
+
+	/*
+	 * Set true if a user request for file search is pending. If set,
+	 * we don't allow the user to queue another.
+	 */
+	gboolean		search_pending;
 
 	/*
 	 * The minimum time to wait after a watch task completes, before
@@ -347,34 +371,6 @@ static int znr_gui_report_bgs(unsigned int bg_start, unsigned int nr_bgs)
 	}
 
 	return 0;
-}
-
-/*
- * Doing a large blockgroup report can be expensive to drives with a large
- * number of zones, in such cases, the GUI can lock up while the operation is
- * pending. Instead, this function is to be called from a g_idle_add() context.
- * This allows the GUI to not lock up at the cost of slightly delaying a
- * blockreport.
- */
-static gboolean znr_gui_deferred_report_bgs(gpointer data)
-{
-	struct znr_gui_bg_report_info *bg_rep = data;
-	unsigned int start = bg_rep->starting_bg;
-	unsigned int nr_bgs = bg_rep->nr_bgs;
-	int ret;
-
-	ret = znr_gui_report_bgs(start, nr_bgs);
-	if (ret) {
-		znr_gui_err("Report Blockgroup Failed",
-			    "Blockgroup %u, %u blockgroups failed (%s)",
-			    start, nr_bgs, strerror(ret));
-                goto out;
-	}
-
-        znr_gui_update();
-out:
-        free(data);
-        return G_SOURCE_REMOVE;
 }
 
 static void znr_gui_update(void)
@@ -1376,8 +1372,8 @@ static gboolean znr_gui_setup_refresh_task(gpointer data)
 	task = g_task_new(NULL, NULL, done, NULL);
 	g_task_set_task_data(task, bg_rep, free);
 
-	/* We need to close any open tabs before a refresh */
-	znr_gui_close_extents_dialog();
+	if (!bg_rep->keep_tabs)
+		znr_gui_close_extents_dialog();
 	g_task_run_in_thread(task, znr_gui_bg_refresh_task);
 	g_object_unref(task);
 	return G_SOURCE_REMOVE;
@@ -1471,74 +1467,202 @@ static void znr_gui_show_bg_cb(GtkWidget *button __attribute__((unused)),
 	znr_gui_update();
 }
 
+static void znr_gui_free_search_info(gpointer data)
+{
+	struct znr_gui_search_info *info = data;
+
+	g_free(info->name);
+	free(info->extents);
+	free(info->extents_info);
+	znr_fs_free_file(info->file);
+
+	g_free(info);
+}
+
+static void znr_gui_search_task(GTask *task,
+				gpointer source_object,
+				gpointer data,
+				GCancellable *cancellable)
+{
+	struct znr_gui_search_info *info = data;
+	struct znr_gui_bg_report_info *bg_rep;
+	struct znr_fs_file *f = NULL;
+	struct znr_extent *extents;
+	unsigned int nr_extents;
+	int ret;
+
+	g_assert(info);
+	g_assert(znrg.search_pending);
+
+	ret = znr_fs_get_file_extents_by_path(info->name, &f, &extents,
+					      &nr_extents);
+	if (ret) {
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+					"File: %s/%s\nError: %s",
+					znr.mnt_dir.f.path, info->name,
+					strerror(errno));
+		goto free;
+	}
+
+	info->extents = extents;
+	info->nr_extents = nr_extents;
+	info->file = f;
+
+	info->extents_info = znr_gui_extent_info(extents, nr_extents, f);
+	if (!info->extents_info) {
+		znr_err("Failed to get extent information\n");
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+					"File: %s/%s\nError: Failed to get extent information",
+					znr.mnt_dir.f.path, info->name);
+		goto free;
+	}
+
+	/*
+	 * Setup a full request if there aren't any outstanding, we want the
+	 * blockgroup writepointers to be up to date when we draw extents. It
+	 * is possible the extents draw first. But the blockgroup report done
+	 * callback will eventually catch up.
+	 */
+	if (!znrg.refresh_pending) {
+		bg_rep = calloc(1, sizeof(struct znr_gui_bg_report_info));
+		if (!bg_rep) {
+			znr_err("Out of memory for blockgroup report\n");
+			g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+						"Out of memory for blockgroup report");
+			goto free;
+		}
+
+		bg_rep->starting_bg = 0;
+		bg_rep->nr_bgs = znr.nr_bgs;
+		/*
+		 * We don't want to close any tabs when searching files, as
+		 * the file tab opened could be immediately closed by the
+		 * blockgroup report task. Also, we are in a task context,
+		 * we cannot safely operate on widgetes.
+		 *
+		 * Instead, allow the blockgroup grid to update slightly out
+		 * of sync.
+		 */
+		bg_rep->keep_tabs = true;
+		znr_gui_setup_refresh_task(bg_rep);
+	}
+
+	g_task_return_pointer(task, info, znr_gui_free_search_info);
+	return;
+free:
+	znr_gui_free_search_info(info);
+}
+
 static void znr_gui_clear_file_search_entry(void)
 {
 	gtk_editable_set_text(GTK_EDITABLE(znrg.search_entry), "");
 	znr_gui_update();
 }
 
-static void znr_gui_search_file_cb(GtkWidget *button, gpointer user_data)
+static void znr_gui_search_done(GObject *source,
+				GAsyncResult *res,
+				gpointer user_data)
 {
-	struct znr_gui_bg_report_info *bg_rep;
+	GError *error = NULL;
 	struct znr_gui_extents_tab *tab;
-	struct znr_fs_file *f = NULL;
 	GtkTextBuffer *text_buffer;
-	struct znr_extent *extents;
-	unsigned int nr_extents;
 	GtkTextIter iter;
-	char *extents_info;
 	char tab_label[256];
-	const char *text;
-	int ret;
+	struct znr_gui_search_info *info =
+		g_task_propagate_pointer(G_TASK(res), &error);
 
-	text = gtk_editable_get_text(GTK_EDITABLE(znrg.search_entry));
-	if (!text || !strlen(text))
-		return;
+	g_assert(znrg.search_pending);
+	znrg.search_pending = false;
 
-	/* Get extents for the file by bath */
-        ret = znr_fs_get_file_extents_by_path(text, &f, &extents, &nr_extents);
-        if (ret) {
-                znr_gui_err("Failed to get file extents",
-			    "File: %s/%s\nError: %s", znr.mnt_dir.f.path, text,
-			    strerror(errno));
-                znr_gui_clear_file_search_entry();
-                return;
-        }
-
-	/* Build extent information string */
-	extents_info = znr_gui_extent_info(extents, nr_extents, f);
-	if (!extents_info) {
-		znr_gui_err("Failed to get extent information\n", NULL);
+	if (error) {
+		znr_gui_clear_file_search_entry();
+		znr_gui_err("File search failed",
+			    "%s", error->message);
+		g_error_free(error);
 		return;
 	}
-
-	bg_rep = calloc(1, sizeof(struct znr_gui_bg_report_info));
-	if (!bg_rep) {
-                znr_err("Out of memory for blockgroup report\n");
-                return;
-        }
-
-	bg_rep->starting_bg = 0;
-	bg_rep->nr_bgs = znr.nr_bgs;
-	g_idle_add(znr_gui_deferred_report_bgs, bg_rep);
 
 	/* Set the extents information text. */
 	text_buffer = gtk_text_buffer_new(NULL);
 	gtk_text_buffer_get_start_iter(text_buffer, &iter);
-	gtk_text_buffer_insert_markup(text_buffer, &iter, extents_info,
-				      strlen(extents_info));
-	free(extents_info);
+	gtk_text_buffer_insert_markup(text_buffer, &iter, info->extents_info,
+				      strlen(info->extents_info));
 
 	/* Open the tab */
-	snprintf(tab_label, sizeof(tab_label), "File %s", f->path);
+	snprintf(tab_label, sizeof(tab_label), "File %s", info->file->path);
 	tab = znr_gui_add_extents_dialog_tab(tab_label, text_buffer);
-	if (!tab)
+	if (!tab) {
+		znr_gui_free_search_info(info);
 		return;
+	}
 
-	tab->file = f;
-	tab->extents = extents;
-	tab->nr_extents = nr_extents;
+	tab->file = info->file;
+	tab->extents = info->extents;
+	tab->nr_extents = info->nr_extents;
 
+	/* Don't free the file, we keep a reference to it */
+	free(info->extents_info);
+	g_free(info->name);
+	g_free(info);
+}
+
+static int znr_gui_setup_search_task(const char *path)
+{
+	GTask *task;
+	struct znr_gui_search_info *info;
+	GAsyncReadyCallback done = znr_gui_search_done;
+
+	g_assert(path);
+
+	if (znrg.search_pending) {
+		znr_err("File search busy\n");
+		return 1;
+	}
+
+	info = g_new0(struct znr_gui_search_info, 1);
+	if (!info)
+		return 1;
+
+	/* This will be freed by the task */
+	info->name = g_strndup(path, PATH_MAX);
+	if (!info->name) {
+		znr_err("Failed to allocate memory for file path\n");
+		g_free(info);
+		return 1;
+	}
+
+	znrg.search_pending = true;
+	task = g_task_new(NULL, NULL, done, NULL);
+	/*
+	 * info will be freed by the done, as the task uses it to store
+	 * extent info
+	 */
+	g_task_set_task_data(task, info, NULL);
+	g_task_run_in_thread(task, znr_gui_search_task);
+	g_object_unref(task);
+	return 0;
+}
+
+static void znr_gui_search_file_cb(GtkWidget *button, gpointer user_data)
+{
+	const char *text;
+	int ret;
+
+	if (znrg.watch_ms || znrg.watch_pending || znrg.watch_source) {
+		znr_gui_err("File search is disabled while watching\n",
+			    NULL);
+		return;
+	}
+
+	text = gtk_editable_get_text(GTK_EDITABLE(znrg.search_entry));
+	if (!text || !strlen(text)) {
+		znr_err("Invalid filename\n");
+		return;
+	}
+
+	ret = znr_gui_setup_search_task(text);
+	if (ret)
+		znr_err("Failed to setup search task\n");
 }
 
 /* This should only be called when it is required to grow the drawing area */
