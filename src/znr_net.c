@@ -448,7 +448,7 @@ static int znr_net_send_report_blockgroups(struct znr_net_client *ncli,
 		bg->dev_zone_wp = htonll(bg->dev_zone_wp);
 		bg->fs_wp = htonll(bg->fs_wp);
 		bg->fs_device_type = htonl(bg->fs_device_type);
-		bg->flags = htonl(flags & ZNR_BG_SHARED_FLAGS);
+		bg->flags = htonl(flags & ~ZNR_BG_LOCAL_FLAGS);
 	}
 
 	/* Send the blockgroups. */
@@ -1182,7 +1182,8 @@ int znr_net_get_blockgroup_report(struct znr_net_client *ncli,
 		bgs->dev_zone_wp = ntohll(recv_bgs->dev_zone_wp);
 		bgs->fs_wp = ntohll(recv_bgs->fs_wp);
 		bgs->fs_device_type = ntohl(recv_bgs->fs_device_type);
-		bgs->flags = ntohl(recv_bgs->flags);
+		bgs->flags = (bgs->flags & ZNR_BG_LOCAL_FLAGS) |
+			     (ntohl(recv_bgs->flags) & ~ZNR_BG_LOCAL_FLAGS);
 	}
 
 free:
